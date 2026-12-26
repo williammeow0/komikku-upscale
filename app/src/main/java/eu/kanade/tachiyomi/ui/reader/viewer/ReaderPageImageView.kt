@@ -1,17 +1,23 @@
 package eu.kanade.tachiyomi.ui.reader.viewer
 
 import android.content.Context
+import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.RectF
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.util.AttributeSet
+import android.util.TypedValue
 import android.view.GestureDetector
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.annotation.AttrRes
 import androidx.annotation.CallSuper
 import androidx.annotation.StyleRes
@@ -68,6 +74,11 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     private var pageView: View? = null
 
+    private var upscaleBadgeView: TextView? = null
+    private var hideBadgeRunnable: Runnable? = null
+    private var isUpscaledPage: Boolean = false
+    private var upscaledModelLabel: String = "SR 2x ✓"
+
     private var config: Config? = null
 
     var onImageLoaded: (() -> Unit)? = null
@@ -102,6 +113,9 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     open fun onPageSelected(forward: Boolean) {
+        if (isUpscaledPage) {
+            showUpscaleStatus(upscaledModelLabel, 2000L)
+        }
         with(pageView as? SubsamplingScaleImageView) {
             if (this == null) return
             if (isReady) {
@@ -175,12 +189,74 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
     }
 
-    fun recycle() = pageView?.let {
-        when (it) {
-            is SubsamplingScaleImageView -> it.recycle()
-            is AppCompatImageView -> it.dispose()
+    fun markUpscaled(label: String = "SR 2x ✓") {
+        isUpscaledPage = true
+        upscaledModelLabel = label
+        if (isVisibleOnScreen()) {
+            showUpscaleStatus(label, 2200L)
+        } else {
+            showUpscaleStatus(null)
         }
-        it.isVisible = false
+    }
+
+    fun showUpscaleStatus(text: String?, autoHideMs: Long = 0L) {
+        hideBadgeRunnable?.let { removeCallbacks(it) }
+        hideBadgeRunnable = null
+
+        if (text.isNullOrEmpty()) {
+            upscaleBadgeView?.isVisible = false
+            return
+        }
+
+        val badge = upscaleBadgeView ?: TextView(context).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            val density = resources.displayMetrics.density
+            val hPad = (8 * density).toInt()
+            val vPad = (4 * density).toInt()
+            setPadding(hPad, vPad, hPad, vPad)
+            background = GradientDrawable().apply {
+                setColor(0xA8141414.toInt())
+                cornerRadius = 12 * density
+            }
+            isClickable = false
+            isFocusable = false
+            val margin = (14 * density).toInt()
+            val lp = LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = margin
+                marginEnd = margin
+            }
+            addView(this, lp)
+            upscaleBadgeView = this
+        }
+
+        badge.animate().cancel()
+        badge.alpha = 1f
+        badge.text = text
+        badge.isVisible = true
+        badge.bringToFront()
+
+        if (autoHideMs > 0L) {
+            val r = Runnable {
+                badge.animate().alpha(0f).setDuration(300L).withEndAction {
+                    badge.isVisible = false
+                }.start()
+            }
+            hideBadgeRunnable = r
+            postDelayed(r, autoHideMs)
+        }
+    }
+
+    fun recycle() {
+        isUpscaledPage = false
+        showUpscaleStatus(null)
+        pageView?.let {
+            when (it) {
+                is SubsamplingScaleImageView -> it.recycle()
+                is AppCompatImageView -> it.dispose()
+            }
+            it.isVisible = false
+        }
     }
 
     /**

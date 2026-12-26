@@ -526,6 +526,8 @@ class ReaderActivity : BaseActivity() {
         config = null
         menuToggleToast?.cancel()
         readingModeToast?.cancel()
+        eu.kanade.tachiyomi.util.upscale.MangaUpscaler.onUserTouch(false)
+        eu.kanade.tachiyomi.util.upscale.MangaUpscaler.onReaderExit(applicationContext)
     }
 
     override fun onPause() {
@@ -613,6 +615,18 @@ class ReaderActivity : BaseActivity() {
      * Dispatches a generic motion event. If the viewer doesn't handle it, call the default
      * implementation.
      */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                eu.kanade.tachiyomi.util.upscale.MangaUpscaler.onUserTouch(true)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                eu.kanade.tachiyomi.util.upscale.MangaUpscaler.onUserTouch(false)
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val handled = viewModel.state.value.viewer?.handleGenericMotionEvent(event) ?: false
         return handled || super.dispatchGenericMotionEvent(event)

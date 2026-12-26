@@ -13,6 +13,7 @@ import androidx.core.view.isVisible
 import androidx.viewpager.widget.ViewPager
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.model.ChapterTransition
 import eu.kanade.tachiyomi.ui.reader.model.InsertPage
@@ -21,8 +22,16 @@ import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation.NavigationRegion
+import eu.kanade.tachiyomi.util.upscale.MangaUpscaler
+import eu.kanade.tachiyomi.util.upscale.UpscaleModelRegistry
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okio.Buffer
+import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.injectLazy
 import kotlin.math.min
@@ -169,7 +178,93 @@ abstract class PagerViewer(
 
     override fun destroy() {
         super.destroy()
+        MangaUpscaler.cancelLookahead()
         scope.cancel()
+    }
+
+    internal fun isCurrentPagePair(first: ReaderPage, second: ReaderPage?): Boolean {
+        val current = adapter.joinedItems.getOrNull(pager.currentItem) ?: return false
+        return current.first === first && current.second === second
+    }
+
+    /**
+     * Aidoku-style single-page lookahead: pre-upscales upcoming individual pages in reading order
+     * into the shared single-page disk cache (zero background bitmap merging overhead; single-page
+     * and double-page modes share 100% of cached pages).
+     */
+    internal fun scheduleUpscaleLookahead() {
+        if (!config.upscaleEnabled || !config.upscalePreloadNext) {
+            MangaUpscaler.cancelLookahead()
+            return
+        }
+        val screenCount = config.upscalePreloadCount.coerceIn(1, 8)
+        val items = adapter.joinedItems
+        val currentPos = pager.currentItem
+        if (currentPos !in items.indices) return
+
+        val step = if (this is R2LPagerViewer) -1 else 1
+        val model = UpscaleModelRegistry.resolve(activity, config.upscaleModelId)
+        val maxShortSide = config.upscaleMaxShortSide
+
+        val tasks = mutableListOf<MangaUpscaler.LookaheadTask>()
+        var screensAdded = 0
+        var idx = currentPos + step
+        while (idx in items.indices && screensAdded < screenCount) {
+            val pair = items[idx]
+            val p1 = pair.first as? ReaderPage
+            val p2 = pair.second as? ReaderPage
+            if (p1 != null && p1 !is InsertPage) {
+                screensAdded++
+                val hasSecond = p2 != null && p2 !is InsertPage && !p1.fullPage
+                tasks.add(
+                    MangaUpscaler.LookaheadTask(
+                        keyHint = "p${p1.number}",
+                        isSpread = false,
+                        bytesProvider = { readSinglePageBytes(p1) },
+                        onCompleted = if (!hasSecond) {
+                            { pager.post { getPageHolder(p1)?.tryApplyCachedUpscale() } }
+                        } else {
+                            null
+                        },
+                    ),
+                )
+                if (hasSecond && p2 != null) {
+                    tasks.add(
+                        MangaUpscaler.LookaheadTask(
+                            keyHint = "p${p2.number}",
+                            isSpread = false,
+                            bytesProvider = { readSinglePageBytes(p2) },
+                            onCompleted = {
+                                pager.post { getPageHolder(p1)?.tryApplyCachedUpscale() }
+                            },
+                        ),
+                    )
+                }
+            }
+            idx += step
+        }
+
+        MangaUpscaler.scheduleLookahead(activity.applicationContext, tasks, model, maxShortSide)
+    }
+
+    private suspend fun ensurePageReady(page: ReaderPage): Boolean {
+        if (page.status == Page.State.Ready) return true
+        val loader = page.chapter.pageLoader ?: return false
+        withContext(Dispatchers.IO) {
+            loader.loadPage(page)
+        }
+        val state = withTimeoutOrNull(15_000L) {
+            page.statusFlow.first { it is Page.State.Ready || it is Page.State.Error }
+        }
+        return state is Page.State.Ready
+    }
+
+    private suspend fun readSinglePageBytes(page: ReaderPage): ByteArray? = withContext(Dispatchers.IO) {
+        if (!ensurePageReady(page)) return@withContext null
+        val streamFn = page.stream ?: return@withContext null
+        val buf = streamFn().use { Buffer().readFrom(it) }
+        if (ImageUtil.isAnimatedAndSupported(buf)) return@withContext null
+        buf.readByteArray()
     }
 
     /**
@@ -250,8 +345,16 @@ abstract class PagerViewer(
         logcat { "onReaderPageSelected: ${page.number}/${pages.size}" }
         activity.onPageSelected(page, hasExtraPage)
 
+        // Cancel any stale foreground upscale jobs on off-screen holders so skipped pages never pile up
+        val activeHolder = getPageHolder(page)
+        pager.children
+            .filterIsInstance<PagerPageHolder>()
+            .filter { it !== activeHolder }
+            .forEach { it.cancelForegroundUpscale() }
+
         // Notify holder of page change
-        getPageHolder(page)?.onPageSelected(forward)
+        activeHolder?.onPageSelected(forward)
+        scheduleUpscaleLookahead()
 
         // Skip preload on inserts it causes unwanted page jumping
         if (page is InsertPage) {

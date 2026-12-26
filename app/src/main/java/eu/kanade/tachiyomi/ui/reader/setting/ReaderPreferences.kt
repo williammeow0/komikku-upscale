@@ -161,6 +161,24 @@ class ReaderPreferences(
 
     val invertedColors: Preference<Boolean> = preferenceStore.getBoolean("pref_inverted_colors", false)
 
+    // region AI Super-Resolution
+    val upscaleEnabled: Preference<Boolean> = preferenceStore.getBoolean("pref_upscale_enabled", true)
+
+    val upscaleModel: Preference<String> = preferenceStore.getString(
+        "pref_upscale_model",
+        eu.kanade.tachiyomi.util.upscale.UpscaleModel.REAL_ESRGAN_ANIME_V3.id,
+    )
+
+    val upscaleMaxShortSide: Preference<Int> = preferenceStore.getInt("pref_upscale_max_short_side", 1600)
+
+    val upscalePreloadNext: Preference<Boolean> = preferenceStore.getBoolean("pref_upscale_preload_next", true)
+
+    val upscalePreloadCount: Preference<Int> = preferenceStore.getInt("pref_upscale_preload_count", 4)
+
+    // 0 = auto-clear when exiting reader (session-only, 64MB sliding window while reading)
+    val upscaleCacheLimitMb: Preference<Int> = preferenceStore.getInt("pref_upscale_cache_limit_mb", 0)
+    // endregion
+
     // endregion
 
     // region Controls

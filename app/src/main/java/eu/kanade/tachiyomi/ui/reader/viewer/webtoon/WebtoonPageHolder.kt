@@ -19,6 +19,8 @@ import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
 import eu.kanade.tachiyomi.ui.webview.WebViewActivity
 import eu.kanade.tachiyomi.util.system.dpToPx
+import eu.kanade.tachiyomi.util.upscale.MangaUpscaler
+import eu.kanade.tachiyomi.util.upscale.UpscaleModelRegistry
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.collectLatest
@@ -84,6 +86,8 @@ class WebtoonPageHolder(
      */
     private var loadJob: Job? = null
 
+    private var upscaleJob: Job? = null
+
     init {
         refreshLayoutParams()
 
@@ -120,6 +124,8 @@ class WebtoonPageHolder(
     override fun recycle() {
         loadJob?.cancel()
         loadJob = null
+        upscaleJob?.cancel()
+        upscaleJob = null
 
         removeErrorLayout()
         frame.recycle()
@@ -194,24 +200,104 @@ class WebtoonPageHolder(
         val streamFn = page?.stream ?: return
 
         try {
+            val upscaleEnabled = viewer.config.upscaleEnabled
+            val upscaleModel = UpscaleModelRegistry.resolve(context, viewer.config.upscaleModelId)
+            val upscaleMaxShortSide = viewer.config.upscaleMaxShortSide
+            val imageConfig = ReaderPageImageView.Config(
+                zoomDuration = viewer.config.doubleTapAnimDuration,
+                minimumScaleType = SubsamplingScaleImageView.SCALE_TYPE_FIT_WIDTH,
+                cropBorders =
+                (viewer.config.imageCropBorders && viewer.isContinuous) ||
+                    (viewer.config.continuousCropBorders && !viewer.isContinuous),
+            )
+            val boundPage = page
+
+            var pendingUpscaleBytes: ByteArray? = null
+            var hitUpscaleCache = false
             val (source, isAnimated) = withIOContext {
-                val source = streamFn().use { process(Buffer().readFrom(it)) }
-                val isAnimated = ImageUtil.isAnimatedAndSupported(source)
-                Pair(source, isAnimated)
+                val processed = streamFn().use { process(Buffer().readFrom(it)) }
+                val isAnimated = ImageUtil.isAnimatedAndSupported(processed)
+                val displaySource = if (!isAnimated && upscaleEnabled) {
+                    val rawBytes = processed.peek().readByteArray()
+                    val cached = MangaUpscaler.getCachedSource(context, rawBytes, upscaleModel)
+                    if (cached != null) {
+                        hitUpscaleCache = true
+                        cached
+                    } else {
+                        pendingUpscaleBytes = rawBytes
+                        processed
+                    }
+                } else {
+                    processed
+                }
+                Pair(displaySource, isAnimated)
             }
             withUIContext {
-                frame.setImage(
-                    source,
-                    isAnimated,
-                    ReaderPageImageView.Config(
-                        zoomDuration = viewer.config.doubleTapAnimDuration,
-                        minimumScaleType = SubsamplingScaleImageView.SCALE_TYPE_FIT_WIDTH,
-                        cropBorders =
-                        (viewer.config.imageCropBorders && viewer.isContinuous) ||
-                            (viewer.config.continuousCropBorders && !viewer.isContinuous),
-                    ),
-                )
+                frame.setImage(source, isAnimated, imageConfig)
+                if (hitUpscaleCache) {
+                    frame.markUpscaled(upscaleModel.badgeLabel)
+                } else {
+                    frame.showUpscaleStatus(null)
+                }
                 removeErrorLayout()
+            }
+
+            val bytesToUpscale = pendingUpscaleBytes
+            if (bytesToUpscale != null && upscaleEnabled) {
+                upscaleJob?.cancel()
+                upscaleJob = scope.launch {
+                    frame.showUpscaleStatus("${upscaleModel.shortName} 超分中…")
+                    val upscaled = MangaUpscaler.upscale(
+                        context = context.applicationContext,
+                        imageBytes = bytesToUpscale,
+                        model = upscaleModel,
+                        maxShortSidePx = upscaleMaxShortSide,
+                        onProgress = { pct ->
+                            if (page === boundPage && frame.isAttachedToWindow) {
+                                frame.showUpscaleStatus("${upscaleModel.shortName} 超分中 ${pct}%")
+                            }
+                        },
+                    )
+                    if (upscaled != null && page === boundPage && frame.isAttachedToWindow) {
+                        frame.setImage(upscaled, false, imageConfig)
+                        frame.markUpscaled(upscaleModel.badgeLabel)
+                    } else if (page === boundPage && frame.isAttachedToWindow) {
+                        frame.showUpscaleStatus(null)
+                    }
+                }
+            }
+
+            if (upscaleEnabled && viewer.config.upscalePreloadNext && boundPage != null) {
+                val pages = boundPage.chapter.pages
+                val preloadCount = viewer.config.upscalePreloadCount.coerceIn(1, 8)
+                if (pages != null) {
+                    val tasks = (1..preloadCount).mapNotNull { offset ->
+                        val nextPage = pages.getOrNull(boundPage.index + offset) ?: return@mapNotNull null
+                        MangaUpscaler.LookaheadTask(
+                            keyHint = "wt-p${nextPage.number}",
+                            isSpread = false,
+                            bytesProvider = {
+                                if (nextPage.status != Page.State.Ready) {
+                                    nextPage.chapter.pageLoader?.loadPage(nextPage)
+                                }
+                                val nextStreamFn = nextPage.stream ?: return@LookaheadTask null
+                                try {
+                                    nextStreamFn().use { it.readBytes() }
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                            },
+                        )
+                    }
+                    if (tasks.isNotEmpty()) {
+                        MangaUpscaler.scheduleLookahead(
+                            context = context.applicationContext,
+                            tasks = tasks,
+                            model = upscaleModel,
+                            maxShortSidePx = upscaleMaxShortSide,
+                        )
+                    }
+                }
             }
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
