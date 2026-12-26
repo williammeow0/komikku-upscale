@@ -1,3 +1,6 @@
+# Keep JNI bridge for AI Super-Resolution
+-keep class eu.kanade.tachiyomi.util.upscale.UpscaleNative { *; }
+
 -dontobfuscate
 
 # Injekt reads the injected type from the generic superclass of its type tokens
@@ -328,3 +331,6 @@
 -dontwarn org.ietf.jgss.Oid
 -dontwarn com.google.re2j.Matcher
 -dontwarn com.google.re2j.Pattern
+
+# ONNX Runtime QNN HTP NPU
+-keep class ai.onnxruntime.** { *; }

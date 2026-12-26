@@ -2,6 +2,7 @@
 .gradle
 #.vscode
 .kotlin
+.cxx
 build
 
 # IDE files

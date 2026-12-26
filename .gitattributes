@@ -4,6 +4,10 @@
 # Windows forced line-endings
 /.idea/* text eol=crlf
 
+# Binary model weights
+*.bin binary
+*.onnx binary
+
 # Gradle wrapper
 *.jar binary
 

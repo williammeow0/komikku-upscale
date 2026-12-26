@@ -1,3 +1,4 @@
+import java.util.Properties
 import mihon.gradle.Config
 import mihon.gradle.getBuildTime
 import mihon.gradle.getLatestCommitCount
@@ -24,14 +25,37 @@ if (Config.includeTelemetry) {
     }
 }
 
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use(::load)
+    }
+}
+val ncnnSdkDirPath: String = (
+    providers.gradleProperty("ncnnSdkDir").orNull
+        ?: localProps.getProperty("ncnn.sdk.dir")
+        ?: System.getenv("NCNN_SDK_DIR")
+        ?: ""
+    ).replace("\\", "/")
+
 android {
     namespace = "eu.kanade.tachiyomi"
 
     defaultConfig {
-        applicationId = "app.komikku"
+        applicationId = "app.komikku.upscale"
 
         versionCode = 82
-        versionName = "1.14.2"
+        versionName = "1.14.2-upscale"
+
+        externalNativeBuild {
+            cmake {
+                arguments += listOf(
+                    "-DNCNN_SDK_DIR=$ncnnSdkDirPath",
+                    "-DANDROID_STL=c++_shared",
+                )
+                cppFlags += listOf("-O3", "-fexceptions", "-frtti")
+            }
+        }
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getLatestCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getLatestCommitSha()}\"")
@@ -108,17 +132,30 @@ android {
         getByName("benchmark").res.directories.add("src/debug/res")
     }
 
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+
     splits {
         abi {
             isEnable = true
-            isUniversalApk = true
+            isUniversalApk = false
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+            include("arm64-v8a")
         }
     }
 
     packaging {
         jniLibs {
+            useLegacyPackaging = true
+            // Keep all Hexagon HTP generations (V68/V69/V73/V75/V79/V81) for broad Snapdragon NPU compatibility;
+            // exclude unused legacy DSP and QNN GPU backends (GPU upscaling uses NCNN Vulkan + GLES3).
+            excludes += setOf(
+                "**/libQnnDsp*.so",
+                "**/libQnnGpu*.so",
+            )
             keepDebugSymbols += listOf(
                 "libandroidx.graphics.path",
                 "libarchive-jni",
@@ -335,6 +372,9 @@ dependencies {
 
     // ZXing Android Embedded
     implementation(sylibs.zxing.android.embedded)
+
+    // Qualcomm Hexagon HTP NPU acceleration (V68-V81) via ONNX Runtime QNN Execution Provider
+    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0")
 }
 
 androidComponents {
