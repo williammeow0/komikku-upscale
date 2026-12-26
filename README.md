@@ -1,5 +1,8 @@
 <div align="center">
 
+> **Komikku Upscale** — Community fork of [komikku-app/komikku](https://github.com/komikku-app/komikku) adding on-device AI manga super-resolution powered by **Qualcomm Hexagon HTP NPU**, **NCNN Vulkan GPU**, and **17-pass GLES3 Anime4K CNN**.
+> See **[UPSCALE.md](./UPSCALE.md)** for benchmarks, architecture, custom model import, and build instructions.
+
 <a href="https://komikku-app.github.io">
   <img width=200px height=200px src="./.github/readme-images/app-icon.png"/>
 </a><br/>
