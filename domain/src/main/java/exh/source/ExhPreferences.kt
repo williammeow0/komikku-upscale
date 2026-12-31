@@ -13,6 +13,7 @@ class ExhPreferences(
     val appShouldAutoUpdate: Preference<Set<String>> = preferenceStore.getStringSet(
         "should_auto_update",
         setOf(
+            AppUpdatePolicy.DISABLE_AUTO_DOWNLOAD,
             AppUpdatePolicy.DEVICE_ONLY_ON_WIFI,
         ),
     )

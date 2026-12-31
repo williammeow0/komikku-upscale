@@ -1,4 +1,4 @@
-name: Build Komikku Upscale APKs
+name: Build & Release Komikku Upscale APKs
 
 on:
   workflow_dispatch:
@@ -11,13 +11,18 @@ on:
         options:
           - preview
           - release
+      publish_release:
+        description: 'Publish APKs to GitHub Releases for in-app OTA updates'
+        required: true
+        default: true
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   NCNN_VERSION: '20260113'
@@ -71,8 +76,73 @@ jobs:
             ./gradlew :app:assemblePreview
           fi
 
-      - name: Upload APKs
+      - name: Sign APKs (when signing secrets are configured)
+        if: ${{ secrets.SIGNING_KEY != '' && secrets.ALIAS != '' && secrets.KEY_STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+        uses: r0adkll/sign-android-release@f30bdd30588842ac76044ecdbd4b6d0e3e813478
+        with:
+          releaseDirectory: app/build/outputs/apk/${{ inputs.build_type || 'preview' }}
+          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
+          alias: ${{ secrets.ALIAS }}
+          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+        env:
+          BUILD_TOOLS_VERSION: '35.0.1'
+
+      - name: Prepare release assets
+        id: prepare
+        run: |
+          set -e
+          BUILD_TYPE="${{ inputs.build_type || 'preview' }}"
+          COMMIT_COUNT=$(git rev-list --count HEAD)
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
+          if [ "$BUILD_TYPE" = "release" ]; then
+            TAG="v${VERSION_NAME}"
+          else
+            TAG="r${COMMIT_COUNT}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "commit_count=${COMMIT_COUNT}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p release-apks
+          APK_DIR="app/build/outputs/apk/${BUILD_TYPE}"
+
+          pick_apk() {
+            local abi="$1"
+            local out="$2"
+            local signed=$(find "$APK_DIR" -maxdepth 1 -name "app-${abi}-${BUILD_TYPE}*signed*.apk" ! -name "*unsigned*" | head -n 1)
+            local fallback=$(find "$APK_DIR" -maxdepth 1 -name "app-${abi}-${BUILD_TYPE}*.apk" | head -n 1)
+            local src="${signed:-$fallback}"
+            if [ -n "$src" ]; then
+              cp "$src" "release-apks/${out}"
+            fi
+          }
+
+          pick_apk "arm64-v8a" "Komikku-Upscale-${TAG}-arm64-v8a.apk"
+          pick_apk "armeabi-v7a" "Komikku-Upscale-${TAG}-armeabi-v7a.apk"
+          pick_apk "x86_64" "Komikku-Upscale-${TAG}-x86_64.apk"
+          pick_apk "universal" "Komikku-Upscale-${TAG}.apk"
+          ls -lh release-apks/
+
+      - name: Upload APKs as Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Komikku-Upscale-${{ inputs.build_type || 'preview' }}-${{ github.run_number }}
-          path: app/build/outputs/apk/**/*.apk
+          name: Komikku-Upscale-${{ steps.prepare.outputs.tag }}
+          path: release-apks/*.apk
+
+      - name: Publish GitHub Release for OTA updates
+        if: ${{ inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="${{ steps.prepare.outputs.tag }}"
+          TITLE="Komikku Upscale ${TAG} (v${{ steps.prepare.outputs.version_name }})"
+          NOTES="On-device AI super-resolution build (${TAG}, based on Komikku v${{ steps.prepare.outputs.version_name }}).\n\n- **arm64-v8a**: 64-bit Android phones/tablets (Snapdragon Hexagon NPU + NNAPI NPU + Vulkan GPU + GLES3)\n- **armeabi-v7a**: 32-bit Android devices (NCNN Vulkan / CPU + GLES3)\n- **x86_64**: Emulators / WSA / Chromebook\n- **Universal** (\`Komikku-Upscale-${TAG}.apk\`): Works on any Android architecture"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-apks/*.apk --clobber
+          else
+            gh release create "$TAG" release-apks/*.apk \
+              --title "$TITLE" \
+              --notes "$(printf '%b' "$NOTES")"
+          fi
