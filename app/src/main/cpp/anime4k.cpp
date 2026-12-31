@@ -328,6 +328,11 @@ bool Anime4K::init(const std::vector<std::string> &shader_paths) {
     return false;
   }
 
+  glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
+  if (max_texture_size <= 0) {
+    max_texture_size = 4096;
+  }
+
   // Probe GL_RGBA16F renderability (required for signed CNN feature maps)
   {
     GLuint probe_tex = create_texture(4, 4, GL_RGBA16F, nullptr);
@@ -388,8 +393,8 @@ bool Anime4K::init(const std::vector<std::string> &shader_paths) {
 
   release_egl_current();
   initialized = true;
-  A4K_LOGD("Anime4K CNN initialized cleanly: %zu passes, scale=%dx%d, fp16_fbo=1",
-           passes.size(), total_scale_w, total_scale_h);
+  A4K_LOGD("Anime4K CNN initialized cleanly: %zu passes, scale=%dx%d, max_tex=%d, fp16_fbo=1",
+           passes.size(), total_scale_w, total_scale_h, max_texture_size);
   return true;
 }
 
@@ -403,6 +408,13 @@ bool Anime4K::process(int in_w, int in_h, const unsigned char *in_rgba,
                       const std::atomic<bool> *abort_ptr) {
   if (!initialized || !in_rgba || !out_rgba || in_w <= 0 || in_h <= 0) return false;
   if (abort_ptr && abort_ptr->load()) return false;
+  const int expected_out_w = in_w * total_scale_w;
+  const int expected_out_h = in_h * total_scale_h;
+  if (expected_out_w > max_texture_size || expected_out_h > max_texture_size) {
+    A4K_LOGE("Anime4K output %dx%d exceeds GL_MAX_TEXTURE_SIZE (%d)",
+             expected_out_w, expected_out_h, max_texture_size);
+    return false;
+  }
   if (!ensure_egl_current()) return false;
 
   std::unordered_map<std::string, TexEntry> textures;

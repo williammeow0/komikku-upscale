@@ -8,6 +8,7 @@
 #include <android/log.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <jni.h>
@@ -30,8 +31,137 @@ static std::atomic<int> g_progress{0};
 static std::atomic<int> g_ui_busy{0};
 static std::atomic<bool> g_abort{false};
 static bool g_realcugan_pro = false;
+static std::string g_active_backend = "未初始化";
 
 namespace {
+
+std::string to_lower_ascii(const char *s) {
+  std::string out;
+  if (!s) return out;
+  for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) {
+    out.push_back(static_cast<char>(std::tolower(*p)));
+  }
+  return out;
+}
+
+struct VulkanDevicePlan {
+  int gpuid = -1;
+  int precision_mode = 1;       // 0 = FP16, 1 = FP32
+  bool fp16_arithmetic = false;
+  bool allow_fused_pipeline = true;
+  bool is_snapdragon = false;
+  std::string device_name = "CPU";
+  std::string vendor_label = "CPU";
+};
+
+bool is_software_or_virtual_gpu(const ncnn::GpuInfo &info, const std::string &lower_name) {
+  const int dev_type = info.type();
+  if (dev_type == 2 || dev_type == 3) return true;
+  return lower_name.find("swiftshader") != std::string::npos ||
+         lower_name.find("llvmpipe") != std::string::npos ||
+         lower_name.find("lavapipe") != std::string::npos ||
+         lower_name.find("virgl") != std::string::npos ||
+         lower_name.find("emulator") != std::string::npos;
+}
+
+bool is_modern_mali_for_fp16_arith(const std::string &lower_name) {
+  if (lower_name.find("immortalis") != std::string::npos) return true;
+  static const char *kModernMali[] = {
+      "mali-g77", "mali-g78", "mali-g510", "mali-g610", "mali-g615",
+      "mali-g620", "mali-g710", "mali-g715", "mali-g720", "mali-g725",
+  };
+  for (const char *tag : kModernMali) {
+    if (lower_name.find(tag) != std::string::npos) return true;
+  }
+  return false;
+}
+
+VulkanDevicePlan probe_vulkan_device_plan() {
+  VulkanDevicePlan plan;
+  ncnn::create_gpu_instance();
+  const int gpu_count = ncnn::get_gpu_count();
+  if (gpu_count <= 0) {
+    return plan;
+  }
+
+  int chosen_idx = -1;
+  const int default_idx = ncnn::get_default_gpu_index();
+  if (default_idx >= 0 && default_idx < gpu_count) {
+    const ncnn::GpuInfo &def_info = ncnn::get_gpu_info(default_idx);
+    if (!is_software_or_virtual_gpu(def_info, to_lower_ascii(def_info.device_name()))) {
+      chosen_idx = default_idx;
+    }
+  }
+  if (chosen_idx < 0) {
+    for (int i = 0; i < gpu_count; ++i) {
+      const ncnn::GpuInfo &info = ncnn::get_gpu_info(i);
+      if (!is_software_or_virtual_gpu(info, to_lower_ascii(info.device_name()))) {
+        chosen_idx = i;
+        break;
+      }
+    }
+  }
+
+  if (chosen_idx < 0) {
+    LOGD("Only software/virtual Vulkan GPU detected; preferring NCNN CPU fallback");
+    return plan;
+  }
+
+  const ncnn::GpuInfo &info = ncnn::get_gpu_info(chosen_idx);
+  const std::string raw_name = info.device_name() ? info.device_name() : "Vulkan GPU";
+  const std::string lower_name = to_lower_ascii(raw_name.c_str());
+  const uint32_t vendor_id = info.vendor_id();
+  const bool fp16_storage_ok = info.support_fp16_storage() && info.support_fp16_packed();
+  const bool fp16_arith_ok = info.support_fp16_arithmetic();
+
+  plan.gpuid = chosen_idx;
+  plan.device_name = raw_name;
+
+  if (vendor_id == 0x5143 || lower_name.find("adreno") != std::string::npos) {
+    plan.vendor_label = "Qualcomm Adreno";
+    plan.is_snapdragon = true;
+    plan.precision_mode = fp16_storage_ok ? 0 : 1;
+    plan.fp16_arithmetic = fp16_storage_ok && fp16_arith_ok;
+    plan.allow_fused_pipeline = true;
+  } else if (vendor_id == 0x13B5 || lower_name.find("mali") != std::string::npos ||
+             lower_name.find("immortalis") != std::string::npos) {
+    plan.vendor_label = lower_name.find("immortalis") != std::string::npos
+                            ? "ARM Immortalis"
+                            : "ARM Mali";
+    plan.precision_mode = fp16_storage_ok ? 0 : 1;
+    plan.fp16_arithmetic =
+        fp16_storage_ok && fp16_arith_ok && is_modern_mali_for_fp16_arith(lower_name);
+    plan.allow_fused_pipeline = true;
+  } else if (vendor_id == 0x1002 || lower_name.find("xclipse") != std::string::npos ||
+             lower_name.find("radeon") != std::string::npos) {
+    plan.vendor_label = "Samsung Xclipse / AMD";
+    plan.precision_mode = fp16_storage_ok ? 0 : 1;
+    plan.fp16_arithmetic = fp16_storage_ok && fp16_arith_ok;
+    plan.allow_fused_pipeline = true;
+  } else if (lower_name.find("maleoon") != std::string::npos) {
+    plan.vendor_label = "Huawei Maleoon";
+    plan.precision_mode = fp16_storage_ok ? 0 : 1;
+    // Conservative FP16 arithmetic off for Maleoon to prevent driver artifacts
+    plan.fp16_arithmetic = false;
+    plan.allow_fused_pipeline = true;
+  } else if (vendor_id == 0x1010 || lower_name.find("powervr") != std::string::npos ||
+             lower_name.find("rogue") != std::string::npos ||
+             lower_name.find("bxs") != std::string::npos ||
+             lower_name.find("dxt") != std::string::npos) {
+    plan.vendor_label = "Imagination PowerVR";
+    // PowerVR Vulkan drivers frequently miscompile FP16 compute/fused pipelines; use safe FP32
+    plan.precision_mode = 1;
+    plan.fp16_arithmetic = false;
+    plan.allow_fused_pipeline = false;
+  } else {
+    plan.vendor_label = "Vulkan GPU";
+    plan.precision_mode = fp16_storage_ok ? 0 : 1;
+    plan.fp16_arithmetic = false;
+    plan.allow_fused_pipeline = true;
+  }
+
+  return plan;
+}
 
 void force_monochrome_output(unsigned char *rgba, int width, int height,
                              int stride) {
@@ -118,30 +248,73 @@ Java_eu_kanade_tachiyomi_util_upscale_UpscaleNative_nativeInitNcnn(
   env->ReleaseStringUTFChars(param_path, p_str);
   env->ReleaseStringUTFChars(bin_path, b_str);
 
-  // GPU 0 (Vulkan), FP16 storage + FP16 arithmetic enabled for Adreno 7xx speed
-  g_waifu2x = new Waifu2x(0, false, 0, 0, true);
-  g_waifu2x->scale = static_cast<int>(scale);
-  g_waifu2x->prepadding = static_cast<int>(prepadding);
-  if (tile_size > 0) {
-    g_waifu2x->tilesize = static_cast<int>(tile_size);
-  }
-  g_waifu2x->tile_sleep_ms = std::max(0, static_cast<int>(tile_sleep_ms));
-  g_waifu2x->progress_ptr = &g_progress;
-  g_waifu2x->ui_busy_ptr = &g_ui_busy;
-  g_waifu2x->should_abort_ptr = &g_abort;
-  g_progress.store(0);
+  const VulkanDevicePlan plan = probe_vulkan_device_plan();
+  const int req_tile = tile_size > 0 ? static_cast<int>(tile_size) : 256;
+  const int req_sleep = std::max(0, static_cast<int>(tile_sleep_ms));
 
-  int ret = g_waifu2x->load(p_path, b_path);
-  if (ret != 0) {
-    LOGE("Failed to load NCNN model: %s / %s (ret=%d)", p_path.c_str(),
-         b_path.c_str(), ret);
-    delete g_waifu2x;
-    g_waifu2x = nullptr;
+  auto try_load = [&](int gpuid, int precision_mode, bool fp16_arith,
+                      bool allow_fused, int effective_tile) -> bool {
+    auto *candidate = new Waifu2x(gpuid, false, 0, precision_mode, fp16_arith);
+    candidate->scale = static_cast<int>(scale);
+    candidate->prepadding = static_cast<int>(prepadding);
+    candidate->tilesize = effective_tile;
+    candidate->tile_sleep_ms = req_sleep;
+    candidate->is_snapdragon = plan.is_snapdragon;
+    candidate->allow_fused_pipeline = allow_fused;
+    candidate->progress_ptr = &g_progress;
+    candidate->ui_busy_ptr = &g_ui_busy;
+    candidate->should_abort_ptr = &g_abort;
+    g_progress.store(0);
+    if (candidate->load(p_path, b_path) == 0) {
+      g_waifu2x = candidate;
+      return true;
+    }
+    delete candidate;
+    return false;
+  };
+
+  bool loaded = false;
+  std::string mode_tag;
+
+  if (plan.gpuid >= 0) {
+    // Tier 1: Device-tuned Vulkan GPU configuration
+    loaded = try_load(plan.gpuid, plan.precision_mode, plan.fp16_arithmetic,
+                      plan.allow_fused_pipeline, req_tile);
+    if (loaded) {
+      mode_tag = g_waifu2x->is_fp16_active() ? "FP16" : "FP32";
+    } else if (plan.precision_mode == 0 || plan.allow_fused_pipeline) {
+      // Tier 2: Safe FP32 Vulkan without fused shader (recovers buggy GPU drivers)
+      LOGD("Primary Vulkan config failed on %s; retrying safe FP32 Vulkan",
+           plan.device_name.c_str());
+      loaded = try_load(plan.gpuid, 1, false, false, std::min(req_tile, 192));
+      if (loaded) {
+        mode_tag = "FP32 安全模式";
+      }
+    }
+  }
+
+  if (!loaded) {
+    // Tier 3: Universal NCNN CPU fallback (works on all Android phones/emulators)
+    LOGD("Vulkan unavailable or failed; falling back to NCNN CPU");
+    loaded = try_load(-1, 1, false, false, std::min(req_tile, 128));
+    if (loaded) {
+      g_active_backend = "NCNN CPU (" + std::to_string(g_waifu2x->num_threads) + " 线程)";
+    }
+  } else {
+    g_active_backend = "Vulkan GPU · " + plan.device_name + " (" + mode_tag + ")";
+  }
+
+  if (!loaded || !g_waifu2x) {
+    LOGE("Failed to load NCNN model on both Vulkan and CPU: %s / %s",
+         p_path.c_str(), b_path.c_str());
+    g_active_backend = "加载失败";
     return JNI_FALSE;
   }
-  LOGD("Loaded NCNN model: %s (scale=%d, prepadding=%d, tilesize=%d, gpu_pipeline=%d)",
-       p_path.c_str(), g_waifu2x->scale, g_waifu2x->prepadding,
-       g_waifu2x->tilesize, g_waifu2x->has_gpu_pipeline() ? 1 : 0);
+
+  LOGD("Loaded NCNN model: %s (backend=%s, scale=%d, prepadding=%d, tilesize=%d, gpu_pipeline=%d)",
+       p_path.c_str(), g_active_backend.c_str(), g_waifu2x->scale,
+       g_waifu2x->prepadding, g_waifu2x->tilesize,
+       g_waifu2x->has_gpu_pipeline() ? 1 : 0);
   return JNI_TRUE;
 }
 
@@ -284,6 +457,7 @@ Java_eu_kanade_tachiyomi_util_upscale_UpscaleNative_nativeInitAnime4K(
     g_anime4k = nullptr;
     return JNI_FALSE;
   }
+  g_active_backend = "GLES3 GPU · Anime4K CNN";
   return JNI_TRUE;
 }
 
@@ -374,6 +548,29 @@ extern "C" JNIEXPORT jint JNICALL
 Java_eu_kanade_tachiyomi_util_upscale_UpscaleNative_nativeGetProgress(
     JNIEnv *, jobject) {
   return g_progress.load();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_eu_kanade_tachiyomi_util_upscale_UpscaleNative_nativeGetGpuSummary(
+    JNIEnv *env, jobject) {
+  const VulkanDevicePlan plan = probe_vulkan_device_plan();
+  std::string summary;
+  if (plan.gpuid < 0) {
+    summary = "无可用硬件 Vulkan GPU（将自动使用多线程 CPU / GLES3）";
+  } else {
+    const std::string mode = (plan.precision_mode == 0)
+                                 ? (plan.fp16_arithmetic ? "FP16 全速" : "FP16 存储")
+                                 : "FP32 安全模式";
+    summary = plan.device_name + " (" + mode + ")";
+  }
+  return env->NewStringUTF(summary.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_eu_kanade_tachiyomi_util_upscale_UpscaleNative_nativeGetActiveBackend(
+    JNIEnv *env, jobject) {
+  std::lock_guard<std::mutex> lock(g_lock);
+  return env->NewStringUTF(g_active_backend.c_str());
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

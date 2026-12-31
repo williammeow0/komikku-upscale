@@ -22,7 +22,6 @@ import eu.kanade.tachiyomi.util.upscale.MangaUpscaler
 import eu.kanade.tachiyomi.util.upscale.UpscaleModelRegistry
 import eu.kanade.tachiyomi.util.upscale.UpscaleModelSpec
 import eu.kanade.tachiyomi.widget.ViewPagerAdapter
-import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
@@ -40,6 +39,7 @@ import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.decoder.ImageDecoder
 import tachiyomi.i18n.MR
+import java.io.ByteArrayOutputStream
 import kotlin.math.max
 
 /**
@@ -209,7 +209,7 @@ class PagerPageHolder(
                     isPreload = false,
                     onProgress = { pct ->
                         if (isAttachedToWindow) {
-                            showUpscaleStatus("${model.shortName} 超分中 ${pct}%")
+                            showUpscaleStatus("${model.shortName} 超分中 $pct%")
                         }
                     },
                 )
@@ -234,7 +234,7 @@ class PagerPageHolder(
                     isPreload = false,
                     onProgress = { pct ->
                         if (isAttachedToWindow) {
-                            showUpscaleStatus("${model.shortName} 1/2 (${pct}%)")
+                            showUpscaleStatus("${model.shortName} 1/2 ($pct%)")
                         }
                     },
                 )
@@ -250,7 +250,7 @@ class PagerPageHolder(
                     isPreload = false,
                     onProgress = { pct ->
                         if (isAttachedToWindow) {
-                            showUpscaleStatus("${model.shortName} 2/2 (${pct}%)")
+                            showUpscaleStatus("${model.shortName} 2/2 ($pct%)")
                         }
                     },
                 )

@@ -46,9 +46,12 @@ public:
   int tile_sleep_ms = 0; // Sleep between tiles for cooling (0 = full speed)
   bool is_snapdragon = false;
   bool disable_grayscale_check = false;
+  bool allow_fused_pipeline = true;
   int num_threads = 1;
   int precision_mode = 0; // 0 = fp16, 1 = fp32, 2 = int8, 3 = bf16
   bool fp16_arithmetic = false;
+  bool is_gpu_enabled() const { return vkdev != nullptr; }
+  bool is_fp16_active() const { return active_fp16; }
 
 private:
   ncnn::VulkanDevice *vkdev;
@@ -60,6 +63,7 @@ private:
   ncnn::Layer *bicubic_2x;
   bool tta_mode;
   bool gpu_pipeline_available = false;
+  bool active_fp16 = false;
 };
 
 #endif // WAIFU2X_H

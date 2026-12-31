@@ -36,17 +36,17 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Manga AI Super-Resolution orchestrator tuned for Snapdragon 7+ Gen 3 (Adreno 732, 8GB RAM).
- * - Uses NCNN-Vulkan (Real-ESRGAN / waifu2x UpConv7 / Real-CUGAN Pro / Custom NCNN) or GLES3 Anime4K CNN.
+ * Universal on-device Manga AI Super-Resolution orchestrator for all Android SoCs & GPUs:
+ * - Auto-routes across Qualcomm Hexagon HTP NPU (QNN), Android NNAPI NPU (Dimensity/Tensor/Exynos),
+ *   multi-vendor NCNN Vulkan GPU (Adreno/Mali/Immortalis/Xclipse/Maleoon/PowerVR), GLES3 Anime4K CNN,
+ *   and NCNN multi-threaded CPU fallback.
+ * - Adapts tile size and output pixel limits to device RAM to prevent OOM on 4-6 GB phones.
  * - Uses Aidoku-style single-page caching so single-page and double-page spreads share 100% of cache.
- * - Strictly prioritizes the currently visible foreground page, promoting in-flight preloads of the
- *   same page instead of aborting completed work.
  */
 object MangaUpscaler {
     private const val TAG = "MangaUpscaler"
     private const val SESSION_SLIDING_CACHE_BYTES = 64L * 1024L * 1024L
     private const val MAX_OUTPUT_DIMENSION = 8192
-    private const val MAX_OUTPUT_PIXELS = 24_000_000L
 
     @Volatile
     private var cacheLimitMbSetting: Int = 0
@@ -127,6 +127,42 @@ object MangaUpscaler {
     @Volatile
     private var activeUsesNpu: Boolean = false
 
+    @Volatile
+    private var activeUsesAnime4K: Boolean = false
+
+    fun getDeviceSummary(context: Context): String {
+        val profile = UpscaleDeviceProfile.detect(context)
+        return "${profile.socDisplayName} · ${profile.primaryAbi} · ${profile.memoryTierLabel}"
+    }
+
+    fun getGpuSummary(context: Context): String {
+        return UpscaleDeviceProfile.detect(context).gpuSummary
+    }
+
+    fun getActiveBackendSummary(context: Context): String {
+        if (activeUsesNpu) {
+            val label = QnnNpuUpscaler.getActiveBackendLabel()
+            if (label.isNotBlank()) return label
+        }
+        if (activeModelId != null && UpscaleNative.isLoaded) {
+            val nativeBackend = try {
+                UpscaleNative.nativeGetActiveBackend()
+            } catch (_: Throwable) {
+                ""
+            }
+            if (nativeBackend.isNotBlank() && nativeBackend != "未初始化") {
+                return nativeBackend
+            }
+        }
+        val profile = UpscaleDeviceProfile.detect(context)
+        return when {
+            profile.supportsQnnHtp -> "待命（优先 Qualcomm Hexagon HTP NPU，自动回退 Vulkan / CPU）"
+            profile.supportsNnapiNpu -> "待命（优先 NNAPI 硬件加速，自动回退 ${profile.gpuSummary}）"
+            UpscaleNative.isLoaded -> "待命（${profile.gpuSummary}）"
+            else -> "当前架构未加载原生超分库"
+        }
+    }
+
     private fun abortActiveInference() {
         if (UpscaleNative.isLoaded) {
             UpscaleNative.nativeAbort()
@@ -135,9 +171,13 @@ object MangaUpscaler {
     }
 
     private fun currentEngineProgress(): Int =
-        if (activeUsesNpu) QnnNpuUpscaler.getProgress()
-        else if (UpscaleNative.isLoaded) UpscaleNative.nativeGetProgress()
-        else 0
+        if (activeUsesNpu) {
+            QnnNpuUpscaler.getProgress()
+        } else if (UpscaleNative.isLoaded) {
+            UpscaleNative.nativeGetProgress()
+        } else {
+            0
+        }
 
     /**
      * Immediately aborts any in-flight inference and clears queued preloads when upscale settings
@@ -216,6 +256,7 @@ object MangaUpscaler {
     }
 
     private fun checkEligibility(
+        context: Context,
         imageBytes: ByteArray,
         maxShortSidePx: Int,
         scale: Int,
@@ -233,9 +274,10 @@ object MangaUpscaler {
             return null
         }
 
+        val maxPixels = UpscaleDeviceProfile.detect(context).maxOutputPixels
         val outW = w.toLong() * scale
         val outH = h.toLong() * scale
-        if (max(outW, outH) > MAX_OUTPUT_DIMENSION || outW * outH > MAX_OUTPUT_PIXELS) {
+        if (max(outW, outH) > MAX_OUTPUT_DIMENSION || outW * outH > maxPixels) {
             return null
         }
         return w to h
@@ -259,7 +301,7 @@ object MangaUpscaler {
 
         val startGen = settingsGeneration.get()
 
-        checkEligibility(imageBytes, maxShortSidePx, model.scale, isSpread) ?: return null
+        checkEligibility(context, imageBytes, maxShortSidePx, model.scale, isSpread) ?: return null
 
         val cacheKey = computeKey(imageBytes, model)
         getCachedBytes(context, imageBytes, model)?.let { return it }
@@ -364,7 +406,22 @@ object MangaUpscaler {
 
                         outBitmap = when {
                             activeUsesNpu -> QnnNpuUpscaler.process(srcBitmap)
-                            model.isAnime4K -> UpscaleNative.nativeProcessAnime4K(srcBitmap)
+                            activeUsesAnime4K -> {
+                                val a4kOut = UpscaleNative.nativeProcessAnime4K(srcBitmap)
+                                if (a4kOut != null || settingsGeneration.get() != startGen) {
+                                    a4kOut
+                                } else {
+                                    // Oversized page (> GL_MAX_TEXTURE_SIZE) or driver issue: fall back to NCNN
+                                    Log.w(TAG, "Anime4K process failed; falling back to NCNN for this model")
+                                    val fallbackSpec = UpscaleModel.REAL_ESRGAN_ANIME_V3.toSpec()
+                                    if (loadNcnnModel(context, fallbackSpec)) {
+                                        activeUsesAnime4K = false
+                                        UpscaleNative.nativeProcessNcnn(srcBitmap)
+                                    } else {
+                                        null
+                                    }
+                                }
+                            }
                             else -> UpscaleNative.nativeProcessNcnn(srcBitmap)
                         }
                         if (outBitmap == null || outBitmap.isRecycled) {
@@ -520,26 +577,34 @@ object MangaUpscaler {
         if (activeModelId == model.id) return true
 
         var usedNpu = false
+        var usedAnime4K = false
         val ok = if (model.isNpu) {
             if (QnnNpuUpscaler.init(context, model.onnxAssetPath)) {
                 usedNpu = true
-                // Free Vulkan/GLES native engines while running on Hexagon NPU
+                // Free Vulkan/GLES native engines while running on NPU
                 if (UpscaleNative.isLoaded) UpscaleNative.nativeDestroy()
                 true
             } else {
-                Log.w(TAG, "Hexagon NPU unavailable; automatically falling back to Vulkan GPU for ${model.id}")
+                Log.w(TAG, "Hardware NPU unavailable; automatically falling back to NCNN GPU/CPU for ${model.id}")
                 loadNcnnModel(context, model)
             }
         } else {
             QnnNpuUpscaler.release()
             if (model.isAnime4K) {
-                loadAnime4K(context, model)
+                if (loadAnime4K(context, model)) {
+                    usedAnime4K = true
+                    true
+                } else {
+                    Log.w(TAG, "Anime4K GLES3 unavailable on this GPU; falling back to NCNN Real-ESRGAN")
+                    loadNcnnModel(context, UpscaleModel.REAL_ESRGAN_ANIME_V3.toSpec())
+                }
             } else {
                 loadNcnnModel(context, model)
             }
         }
 
         activeUsesNpu = ok && usedNpu
+        activeUsesAnime4K = ok && usedAnime4K
         activeModelId = if (ok) model.id else null
         return ok
     }
@@ -571,13 +636,19 @@ object MangaUpscaler {
                 paramPath = paramFile.absolutePath
                 binPath = binFile.absolutePath
             }
+            val deviceTileLimit = UpscaleDeviceProfile.detect(context).recommendedTileSize
+            val effectiveTileSize = if (model.tileSize > 0) {
+                min(model.tileSize, deviceTileLimit)
+            } else {
+                deviceTileLimit
+            }
             UpscaleNative.nativeInitNcnn(
                 paramPath = paramPath,
                 binPath = binPath,
                 scale = model.scale,
                 prepadding = model.prepadding,
                 isRealCuganPro = model.isRealCuganPro,
-                tileSize = model.tileSize,
+                tileSize = effectiveTileSize,
                 tileSleepMs = model.tileSleepMs,
             )
         } catch (t: Throwable) {
@@ -638,6 +709,7 @@ object MangaUpscaler {
             UpscaleNative.nativeDestroy()
         }
         activeUsesNpu = false
+        activeUsesAnime4K = false
         activeModelId = null
     }
 }

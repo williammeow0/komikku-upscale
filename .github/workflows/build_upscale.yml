@@ -1,0 +1,78 @@
+name: Build Komikku Upscale APKs
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build variant (preview or release)'
+        required: true
+        default: 'preview'
+        type: choice
+        options:
+          - preview
+          - release
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NCNN_VERSION: '20260113'
+
+jobs:
+  build:
+    name: Build Universal & Split APKs
+    runs-on: 'ubuntu-24.04'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version-file: .github/.java-version
+          distribution: temurin
+
+      - name: Cache NCNN Android Vulkan SDK
+        id: cache-ncnn
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ncnn-${{ env.NCNN_VERSION }}-android-vulkan
+          key: ncnn-${{ env.NCNN_VERSION }}-android-vulkan
+
+      - name: Download NCNN Android Vulkan SDK
+        if: steps.cache-ncnn.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          curl -fSL "https://github.com/Tencent/ncnn/releases/download/${NCNN_VERSION}/ncnn-${NCNN_VERSION}-android-vulkan.zip" \
+            -o "${RUNNER_TEMP}/ncnn.zip"
+          unzip -q "${RUNNER_TEMP}/ncnn.zip" -d "${RUNNER_TEMP}"
+          rm -f "${RUNNER_TEMP}/ncnn.zip"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Check formatting
+        run: ./gradlew spotlessCheck
+
+      - name: Build APKs
+        env:
+          NCNN_SDK_DIR: ${{ runner.temp }}/ncnn-${{ env.NCNN_VERSION }}-android-vulkan
+        run: |
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            ./gradlew :app:assembleRelease
+          else
+            ./gradlew :app:assemblePreview
+          fi
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: Komikku-Upscale-${{ inputs.build_type || 'preview' }}-${{ github.run_number }}
+          path: app/build/outputs/apk/**/*.apk

@@ -254,7 +254,7 @@ class WebtoonPageHolder(
                         maxShortSidePx = upscaleMaxShortSide,
                         onProgress = { pct ->
                             if (page === boundPage && frame.isAttachedToWindow) {
-                                frame.showUpscaleStatus("${upscaleModel.shortName} 超分中 ${pct}%")
+                                frame.showUpscaleStatus("${upscaleModel.shortName} 超分中 $pct%")
                             }
                         },
                     )

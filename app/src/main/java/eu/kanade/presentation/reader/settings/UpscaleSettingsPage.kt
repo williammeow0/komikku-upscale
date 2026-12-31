@@ -16,6 +16,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -48,11 +49,48 @@ internal fun UpscaleSettingsPage(screenModel: ReaderSettingsScreenModel) {
     val allModels = remember(refreshTick) { UpscaleModelRegistry.allModels(context) }
     val currentModel = remember(modelId, refreshTick) { UpscaleModelRegistry.resolve(context, modelId) }
     val customDir = remember { UpscaleModelRegistry.customModelsDir(context).absolutePath }
+    val deviceSummary = remember { MangaUpscaler.getDeviceSummary(context) }
+    val gpuSummary = remember { MangaUpscaler.getGpuSummary(context) }
+    val backendSummary = remember(modelId, enabled, refreshTick) {
+        MangaUpscaler.getActiveBackendSummary(context)
+    }
 
     CheckboxItem(
-        label = "启用 AI 超分（Hexagon NPU / Vulkan GPU）",
+        label = "启用 AI 超分（全机型 NPU / GPU / CPU 自适应）",
         pref = screenModel.preferences.upscaleEnabled,
     )
+
+    Surface(
+        tonalElevation = 2.dp,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = MaterialTheme.padding.medium, vertical = 4.dp),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = "当前设备与加速引擎",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "平台：$deviceSummary",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "显卡：$gpuSummary",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "后端：$backendSummary",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
 
     if (enabled) {
         CheckboxItem(

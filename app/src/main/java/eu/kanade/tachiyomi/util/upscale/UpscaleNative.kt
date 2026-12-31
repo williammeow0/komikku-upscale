@@ -45,6 +45,10 @@ internal object UpscaleNative {
 
     external fun nativeGetProgress(): Int
 
+    external fun nativeGetGpuSummary(): String
+
+    external fun nativeGetActiveBackend(): String
+
     external fun nativeIsMonochromeBitmap(bitmap: Bitmap): Boolean
 
     external fun nativePackNpuTile(

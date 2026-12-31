@@ -50,10 +50,10 @@ enum class UpscaleModel(
 ) {
     REAL_ESRGAN_ANIME_NPU(
         id = "realesrgan_anime_v3_2x_npu",
-        label = "Real-ESRGAN Anime 2x（Hexagon NPU·推荐）",
-        subtitle = "高通专职 HTP NPU 加速 · 同款印刷级网点、速度更快更省电",
-        shortName = "ESRGAN NPU",
-        badgeLabel = "ESRGAN NPU ✓",
+        label = "Real-ESRGAN Anime 2x（智能 NPU 优先·推荐）",
+        subtitle = "优先高通 Hexagon / 通用 NNAPI NPU 加速，不支持时自动回退 Vulkan GPU 或 CPU",
+        shortName = "ESRGAN 智能",
+        badgeLabel = "ESRGAN 2x ✓",
         assetDir = "upscale/realesrgan",
         modelStem = "x2",
         scale = 2,
@@ -67,8 +67,8 @@ enum class UpscaleModel(
     ),
     REAL_ESRGAN_ANIME_V3(
         id = "realesrgan_anime_v3_2x",
-        label = "Real-ESRGAN Anime 2x（Vulkan GPU）",
-        subtitle = "印刷级黑白网点与细线重建 · Adreno GPU 通用回退",
+        label = "Real-ESRGAN Anime 2x（Vulkan GPU / 全机型通用）",
+        subtitle = "兼容骁龙 / 天玑 / 麒麟 / 猎户座 / Tensor 全系 GPU，无 Vulkan 自动回退 CPU",
         shortName = "ESRGAN",
         badgeLabel = "ESRGAN 2x ✓",
         assetDir = "upscale/realesrgan",
@@ -81,8 +81,8 @@ enum class UpscaleModel(
     ),
     ANIME4K_ULTRA(
         id = "anime4k_cnn_m_2x",
-        label = "Anime4K CNN 2x（0.15 秒极速 GPU）",
-        subtitle = "17 层 GLES3 轻量 CNN · 零等待最省电",
+        label = "Anime4K CNN 2x（极速 GLES3 GPU）",
+        subtitle = "17 层 GLES3 轻量 CNN · 毫秒级出图最省电（不兼容机型自动回退 NCNN）",
         shortName = "Anime4K",
         badgeLabel = "Anime4K CNN ✓",
         assetDir = "upscale/anime4k",

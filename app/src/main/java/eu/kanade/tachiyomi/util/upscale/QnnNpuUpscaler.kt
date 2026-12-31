@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtLoggingLevel
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.providers.NNAPIFlags
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
@@ -14,15 +15,20 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.Collections
+import java.util.EnumSet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 /**
- * Qualcomm Hexagon HTP (V73 / V75) NPU upscaler powered by ONNX Runtime QNN Execution Provider.
- * - Runs static 272x272 -> 544x544 FP16 inference on Hexagon HMX in burst mode.
- * - Compiles and caches the QNN HTP context binary on first run so subsequent launches load in ~100ms.
- * - Enforces pure monochrome output on neutral B&W manga inputs (no chromatic tint).
+ * Multi-vendor NPU upscaler powered by ONNX Runtime:
+ * 1. Qualcomm Snapdragon (arm64-v8a): Hexagon HTP NPU via QNN Execution Provider (W8A16 / FP16)
+ *    with cached QNN context binary (~100ms cold load after first compile).
+ * 2. MediaTek Dimensity / Google Tensor / Samsung Exynos / other Android 9+ arm64-v8a SoCs:
+ *    Android NNAPI Execution Provider (FP16, CPU disabled) with a single-tile benchmark & validity
+ *    probe so slow or broken vendor drivers automatically fall back to NCNN Vulkan GPU.
+ * 3. Non-arm64 ABIs or devices without hardware NPU: returns false cleanly with zero crash so
+ *    MangaUpscaler transparently routes to NCNN Vulkan GPU or CPU.
  */
 internal object QnnNpuUpscaler {
     private const val TAG = "QnnNpuUpscaler"
@@ -33,6 +39,8 @@ internal object QnnNpuUpscaler {
     private const val TILE_OUT = TILE_IN * SCALE // 544
     private const val OUT_PAD = TILE_PAD * SCALE // 16
     private const val CONTEXT_CACHE_VERSION = "v2_htp_272"
+    // Reject NNAPI if a single 272x272 tile takes longer than 220ms (~7.7s/page); Vulkan GPU is faster
+    private const val MAX_ACCEPTABLE_NNAPI_TILE_MS = 220L
 
     private val lock = Any()
     private val abortFlag = AtomicBoolean(false)
@@ -47,6 +55,12 @@ internal object QnnNpuUpscaler {
 
     @Volatile
     private var loadedAssetPath: String? = null
+
+    @Volatile
+    private var activeBackendLabel: String = ""
+
+    @Volatile
+    private var nnapiRejectedForDevice: Boolean = false
 
     private var inputDirectByteBuf: ByteBuffer? = null
     private var inputDirectBuf: FloatBuffer? = null
@@ -68,52 +82,160 @@ internal object QnnNpuUpscaler {
 
     fun getProgress(): Int = progressPct.get()
 
+    fun getActiveBackendLabel(): String = activeBackendLabel
+
     fun init(context: Context, onnxAssetPath: String): Boolean = synchronized(lock) {
         if (session != null && loadedAssetPath == onnxAssetPath) {
             return true
         }
         releaseLocked()
 
+        val profile = UpscaleDeviceProfile.detect(context)
+        if (!profile.isArm64 || !profile.hasOrtRuntime) {
+            Log.d(
+                TAG,
+                "ONNX Runtime NPU unavailable on ABI=${profile.primaryAbi} (hasOrt=${profile.hasOrtRuntime})",
+            )
+            return false
+        }
+
         val t0 = SystemClock.elapsedRealtime()
         try {
-            val nativeLibDir = context.applicationInfo.nativeLibraryDir
-            val htpBackendPath = File(nativeLibDir, "libQnnHtp.so").absolutePath
-            if (!File(htpBackendPath).isFile) {
-                Log.e(TAG, "libQnnHtp.so not found in $nativeLibDir")
-                return false
-            }
-
-            // Critical on HyperOS/Android: system Zygote pre-sets ADSP_LIBRARY_PATH without nativeLibDir,
-            // causing FastRPC to load the ROM's older /vendor/lib/rfsa/adsp/libQnnHtpV73Skel.so instead
-            // of our bundled QNN 2.42 Skel -> Stub/Skel mismatch (QNN_DEVICE_ERROR_INVALID_CONFIG).
-            val dspPath = "$nativeLibDir;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp"
-            try {
-                Os.setenv("ADSP_LIBRARY_PATH", dspPath, true)
-                Log.d(TAG, "Set ADSP_LIBRARY_PATH=$dspPath")
-            } catch (t: Throwable) {
-                Log.w(TAG, "Os.setenv ADSP_LIBRARY_PATH failed", t)
-            }
-
             val modelDir = File(context.cacheDir, "upscale_npu_models").apply { mkdirs() }
             val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
 
-            data class Candidate(
-                val name: String,
-                val assetPath: String,
-                val qnnOptions: Map<String, String>,
-                val strictNpuOnly: Boolean,
-            )
+            // Tier 1: Qualcomm Hexagon HTP NPU (QNN EP) on Snapdragon / compatible devices
+            var sess: OrtSession? = null
+            var backendLabel = ""
+            if (profile.supportsQnnHtp) {
+                val qnnResult = initQnnHtpLocked(context, ortEnv, modelDir, onnxAssetPath)
+                if (qnnResult != null) {
+                    sess = qnnResult.first
+                    backendLabel = qnnResult.second
+                }
+            }
 
-            val fp16AssetPath = onnxAssetPath.replace("_w8a16.onnx", "_fp16.onnx")
-            val candidates = buildList {
+            // Tier 2: Android NNAPI NPU (Dimensity APU / Tensor TPU / Exynos NPU / etc.)
+            if (sess == null && profile.supportsNnapiNpu && !nnapiRejectedForDevice) {
+                val nnapiResult = initNnapiLocked(context, ortEnv, modelDir, onnxAssetPath, profile)
+                if (nnapiResult != null) {
+                    sess = nnapiResult.first
+                    backendLabel = nnapiResult.second
+                }
+            }
+
+            if (sess == null) {
+                releaseLocked()
+                return false
+            }
+
+            session = sess
+            loadedAssetPath = onnxAssetPath
+            activeBackendLabel = backendLabel
+            ensureBuffersAllocated()
+
+            val elapsed = SystemClock.elapsedRealtime() - t0
+            Log.d(
+                TAG,
+                "NPU session ready in ${elapsed}ms (backend=$backendLabel, inputs=${sess.inputNames}, outputs=${sess.outputNames})",
+            )
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to initialize NPU session", t)
+            releaseLocked()
+            false
+        }
+    }
+
+    private fun ensureBuffersAllocated() {
+        if (inputDirectBuf == null) {
+            val elemCount = 3 * TILE_IN * TILE_IN
+            val byteBuf = ByteBuffer.allocateDirect(elemCount * 4)
+                .order(ByteOrder.nativeOrder())
+            inputDirectByteBuf = byteBuf
+            inputDirectBuf = byteBuf.asFloatBuffer()
+            if (!UpscaleNative.isLoaded) {
+                inputScratch = FloatArray(elemCount)
+            }
+        }
+        if (!UpscaleNative.isLoaded && outputScratch == null) {
+            outputScratch = FloatArray(3 * TILE_OUT * TILE_OUT)
+        }
+    }
+
+    private fun extractOnnxAsset(context: Context, modelDir: File, assetPath: String): File? {
+        val onnxFile = File(modelDir, File(assetPath).name)
+        if (onnxFile.isFile && onnxFile.length() > 0L) return onnxFile
+        return try {
+            val tmp = File(modelDir, "${onnxFile.name}.tmp")
+            context.assets.open(assetPath).use { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+            }
+            tmp.renameTo(onnxFile)
+            onnxFile
+        } catch (t: Throwable) {
+            Log.w(TAG, "Asset $assetPath missing or unreadable: ${t.message}")
+            null
+        }
+    }
+
+    private fun initQnnHtpLocked(
+        context: Context,
+        ortEnv: OrtEnvironment,
+        modelDir: File,
+        onnxAssetPath: String,
+    ): Pair<OrtSession, String>? {
+        val nativeLibDir = context.applicationInfo.nativeLibraryDir
+        val htpBackendPath = File(nativeLibDir, "libQnnHtp.so").absolutePath
+        if (!File(htpBackendPath).isFile) {
+            Log.d(TAG, "libQnnHtp.so not found in $nativeLibDir")
+            return null
+        }
+
+        // Critical on HyperOS/Android: system Zygote pre-sets ADSP_LIBRARY_PATH without nativeLibDir,
+        // causing FastRPC to load the ROM's older /vendor/lib/rfsa/adsp/libQnnHtpV73Skel.so instead
+        // of our bundled QNN Skel -> Stub/Skel mismatch (QNN_DEVICE_ERROR_INVALID_CONFIG).
+        val dspPath = "$nativeLibDir;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp"
+        try {
+            Os.setenv("ADSP_LIBRARY_PATH", dspPath, true)
+            Log.d(TAG, "Set ADSP_LIBRARY_PATH=$dspPath")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Os.setenv ADSP_LIBRARY_PATH failed", t)
+        }
+
+        data class Candidate(
+            val name: String,
+            val assetPath: String,
+            val qnnOptions: Map<String, String>,
+            val strictNpuOnly: Boolean,
+        )
+
+        val fp16AssetPath = onnxAssetPath.replace("_w8a16.onnx", "_fp16.onnx")
+        val candidates = buildList {
+            add(
+                Candidate(
+                    name = "w8a16_strict",
+                    assetPath = onnxAssetPath,
+                    qnnOptions = mapOf(
+                        "backend_path" to htpBackendPath,
+                        "htp_performance_mode" to "burst",
+                        "enable_htp_fp16_precision" to "0",
+                        "htp_graph_finalization_optimization_mode" to "3",
+                        "qnn_context_priority" to "high",
+                        "rpc_control_latency" to "10",
+                    ),
+                    strictNpuOnly = true,
+                ),
+            )
+            if (fp16AssetPath != onnxAssetPath) {
                 add(
                     Candidate(
-                        name = "w8a16_strict",
-                        assetPath = onnxAssetPath,
+                        name = "fp16_strict",
+                        assetPath = fp16AssetPath,
                         qnnOptions = mapOf(
                             "backend_path" to htpBackendPath,
                             "htp_performance_mode" to "burst",
-                            "enable_htp_fp16_precision" to "0",
+                            "enable_htp_fp16_precision" to "1",
                             "htp_graph_finalization_optimization_mode" to "3",
                             "qnn_context_priority" to "high",
                             "rpc_control_latency" to "10",
@@ -121,135 +243,169 @@ internal object QnnNpuUpscaler {
                         strictNpuOnly = true,
                     ),
                 )
-                if (fp16AssetPath != onnxAssetPath) {
-                    add(
-                        Candidate(
-                            name = "fp16_strict",
-                            assetPath = fp16AssetPath,
-                            qnnOptions = mapOf(
-                                "backend_path" to htpBackendPath,
-                                "htp_performance_mode" to "burst",
-                                "enable_htp_fp16_precision" to "1",
-                                "htp_graph_finalization_optimization_mode" to "3",
-                                "qnn_context_priority" to "high",
-                                "rpc_control_latency" to "10",
-                            ),
-                            strictNpuOnly = true,
-                        ),
-                    )
-                }
-                add(
-                    Candidate(
-                        name = "w8a16_hybrid",
-                        assetPath = onnxAssetPath,
-                        qnnOptions = mapOf(
-                            "backend_path" to htpBackendPath,
-                            "htp_performance_mode" to "burst",
-                            "enable_htp_fp16_precision" to "0",
-                            "htp_graph_finalization_optimization_mode" to "3",
-                            "qnn_context_priority" to "high",
-                            "rpc_control_latency" to "10",
-                        ),
-                        strictNpuOnly = false,
-                    ),
-                )
             }
+            add(
+                Candidate(
+                    name = "w8a16_hybrid",
+                    assetPath = onnxAssetPath,
+                    qnnOptions = mapOf(
+                        "backend_path" to htpBackendPath,
+                        "htp_performance_mode" to "burst",
+                        "enable_htp_fp16_precision" to "0",
+                        "htp_graph_finalization_optimization_mode" to "3",
+                        "qnn_context_priority" to "high",
+                        "rpc_control_latency" to "10",
+                    ),
+                    strictNpuOnly = false,
+                ),
+            )
+        }
 
-            var activeProfile = ""
-            var loadedCachedCtx = false
-            var sess: OrtSession? = null
-            var lastError: Throwable? = null
-
-            for ((idx, cand) in candidates.withIndex()) {
-                val onnxFile = File(modelDir, File(cand.assetPath).name)
-                if (!onnxFile.isFile || onnxFile.length() <= 0L) {
+        for ((idx, cand) in candidates.withIndex()) {
+            val onnxFile = extractOnnxAsset(context, modelDir, cand.assetPath) ?: continue
+            val ctxFile = File(modelDir, "${onnxFile.nameWithoutExtension}_${cand.name}_${CONTEXT_CACHE_VERSION}_ctx.onnx")
+            val useCachedCtx = ctxFile.isFile && ctxFile.length() > 0L
+            val verboseLog = idx > 0
+            try {
+                val sess = if (useCachedCtx) {
                     try {
-                        val tmp = File(modelDir, "${onnxFile.name}.tmp")
-                        context.assets.open(cand.assetPath).use { input ->
-                            tmp.outputStream().use { output -> input.copyTo(output) }
-                        }
-                        tmp.renameTo(onnxFile)
+                        createQnnSession(
+                            ortEnv,
+                            ctxFile.absolutePath,
+                            cand.qnnOptions,
+                            generateCtxPath = null,
+                            strictNpuOnly = cand.strictNpuOnly,
+                            verboseLog = false,
+                        )
                     } catch (t: Throwable) {
-                        Log.w(TAG, "Asset ${cand.assetPath} missing, skipping candidate ${cand.name}")
-                        continue
-                    }
-                }
-
-                val ctxFile = File(modelDir, "${onnxFile.nameWithoutExtension}_${cand.name}_${CONTEXT_CACHE_VERSION}_ctx.onnx")
-                val useCachedCtx = ctxFile.isFile && ctxFile.length() > 0L
-                val verboseLog = idx > 0
-                try {
-                    sess = if (useCachedCtx) {
-                        try {
-                            createQnnSession(
-                                ortEnv,
-                                ctxFile.absolutePath,
-                                cand.qnnOptions,
-                                generateCtxPath = null,
-                                strictNpuOnly = cand.strictNpuOnly,
-                                verboseLog = false,
-                            )
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "Cached QNN context failed to load for ${cand.name}, recompiling", t)
-                            ctxFile.delete()
-                            createQnnSession(
-                                ortEnv,
-                                onnxFile.absolutePath,
-                                cand.qnnOptions,
-                                generateCtxPath = ctxFile.absolutePath,
-                                strictNpuOnly = cand.strictNpuOnly,
-                                verboseLog = true,
-                            )
-                        }
-                    } else {
+                        Log.w(TAG, "Cached QNN context failed to load for ${cand.name}, recompiling", t)
+                        ctxFile.delete()
                         createQnnSession(
                             ortEnv,
                             onnxFile.absolutePath,
                             cand.qnnOptions,
                             generateCtxPath = ctxFile.absolutePath,
                             strictNpuOnly = cand.strictNpuOnly,
-                            verboseLog = verboseLog,
+                            verboseLog = true,
                         )
                     }
-                    activeProfile = cand.name
-                    loadedCachedCtx = useCachedCtx
-                    break
-                } catch (t: Throwable) {
-                    lastError = t
-                    Log.w(TAG, "QNN candidate '${cand.name}' failed: ${t.message}")
+                } else {
+                    createQnnSession(
+                        ortEnv,
+                        onnxFile.absolutePath,
+                        cand.qnnOptions,
+                        generateCtxPath = ctxFile.absolutePath,
+                        strictNpuOnly = cand.strictNpuOnly,
+                        verboseLog = verboseLog,
+                    )
+                }
+                val tag = if (cand.name.startsWith("fp16")) "FP16" else "W8A16"
+                return sess to "Qualcomm Hexagon HTP NPU ($tag)"
+            } catch (t: Throwable) {
+                Log.w(TAG, "QNN candidate '${cand.name}' failed: ${t.message}")
+            }
+        }
+        return null
+    }
+
+    private fun initNnapiLocked(
+        context: Context,
+        ortEnv: OrtEnvironment,
+        modelDir: File,
+        onnxAssetPath: String,
+        profile: UpscaleDeviceProfile,
+    ): Pair<OrtSession, String>? {
+        val fp16AssetPath = onnxAssetPath.replace("_w8a16.onnx", "_fp16.onnx")
+        val onnxFile = extractOnnxAsset(context, modelDir, fp16AssetPath)
+            ?: extractOnnxAsset(context, modelDir, onnxAssetPath)
+            ?: return null
+
+        val opts = OrtSession.SessionOptions()
+        var sess: OrtSession? = null
+        try {
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            // Prevent NNAPI from silently falling back to slow CPU execution
+            opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+            opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16, NNAPIFlags.CPU_DISABLED))
+            sess = ortEnv.createSession(onnxFile.absolutePath, opts)
+        } catch (t: Throwable) {
+            Log.w(TAG, "NNAPI session creation failed on ${profile.socDisplayName}: ${t.message}")
+            nnapiRejectedForDevice = true
+            return null
+        } finally {
+            opts.close()
+        }
+
+        // Probe one tile (warmup + timed run) to verify numeric validity and real NPU speed
+        ensureBuffersAllocated()
+        val floatBuf = inputDirectBuf ?: run {
+            sess.close()
+            return null
+        }
+        val inputShape = longArrayOf(1L, 3L, TILE_IN.toLong(), TILE_IN.toLong())
+        val inputName = sess.inputNames.first()
+        try {
+            val elemCount = 3 * TILE_IN * TILE_IN
+            floatBuf.clear()
+            for (i in 0 until elemCount) {
+                floatBuf.put(0.5f)
+            }
+            floatBuf.rewind()
+
+            // Warmup run (compiles/caches NNAPI plan)
+            OnnxTensor.createTensor(ortEnv, floatBuf, inputShape).use { inTensor ->
+                sess.run(Collections.singletonMap(inputName, inTensor)).use { /* warmup */ }
+            }
+
+            // Timed probe run
+            floatBuf.rewind()
+            val tProbe0 = SystemClock.elapsedRealtime()
+            var validOutput = false
+            OnnxTensor.createTensor(ortEnv, floatBuf, inputShape).use { inTensor ->
+                sess.run(Collections.singletonMap(inputName, inTensor)).use { res ->
+                    val outTensor = res[0] as OnnxTensor
+                    val outBuf = outTensor.floatBuffer
+                    var finiteCount = 0
+                    var nonZeroCount = 0
+                    val sampleStep = (outBuf.remaining() / 64).coerceAtLeast(1)
+                    var pos = 0
+                    while (pos < outBuf.limit()) {
+                        val v = outBuf.get(pos)
+                        if (v.isFinite()) {
+                            finiteCount++
+                            if (v > 0.05f && v < 0.98f) nonZeroCount++
+                        } else {
+                            finiteCount = -1
+                            break
+                        }
+                        pos += sampleStep
+                    }
+                    validOutput = finiteCount > 0 && nonZeroCount > 0
                 }
             }
-
-            if (sess == null) {
-                throw lastError ?: IllegalStateException("All QNN HTP candidates failed")
-            }
-
-            session = sess
-            loadedAssetPath = onnxAssetPath
-            if (inputDirectBuf == null) {
-                val elemCount = 3 * TILE_IN * TILE_IN
-                val byteBuf = ByteBuffer.allocateDirect(elemCount * 4)
-                    .order(ByteOrder.nativeOrder())
-                inputDirectByteBuf = byteBuf
-                inputDirectBuf = byteBuf.asFloatBuffer()
-                if (!UpscaleNative.isLoaded) {
-                    inputScratch = FloatArray(elemCount)
-                }
-            }
-            if (!UpscaleNative.isLoaded && outputScratch == null) {
-                outputScratch = FloatArray(3 * TILE_OUT * TILE_OUT)
-            }
-
-            val elapsed = SystemClock.elapsedRealtime() - t0
+            val probeMs = SystemClock.elapsedRealtime() - tProbe0
             Log.d(
                 TAG,
-                "Hexagon HTP NPU session ready in ${elapsed}ms (profile=$activeProfile, cachedCtx=$loadedCachedCtx, inputs=${sess.inputNames}, outputs=${sess.outputNames})",
+                "NNAPI probe on ${profile.socDisplayName}: tile=${probeMs}ms valid=$validOutput",
             )
-            true
+            if (!validOutput || probeMs > MAX_ACCEPTABLE_NNAPI_TILE_MS) {
+                Log.w(
+                    TAG,
+                    "Rejecting NNAPI on ${profile.socDisplayName} (valid=$validOutput, tile=${probeMs}ms > ${MAX_ACCEPTABLE_NNAPI_TILE_MS}ms); falling back to Vulkan GPU",
+                )
+                nnapiRejectedForDevice = true
+                sess.close()
+                return null
+            }
+            return sess to "NNAPI 硬件加速 · ${profile.socVendor.displayName} (FP16)"
         } catch (t: Throwable) {
-            Log.e(TAG, "Failed to initialize Hexagon HTP NPU session", t)
-            releaseLocked()
-            false
+            Log.w(TAG, "NNAPI probe failed on ${profile.socDisplayName}: ${t.message}")
+            nnapiRejectedForDevice = true
+            try {
+                sess.close()
+            } catch (_: Throwable) {
+            }
+            return null
         }
     }
 
@@ -476,7 +632,7 @@ internal object QnnNpuUpscaler {
         val totalMs = SystemClock.elapsedRealtime() - t0
         Log.d(
             TAG,
-            "Hexagon HTP NPU upscale ${w}x${h} -> ${outW}x${outH} tiles=$totalTiles total=${totalMs}ms (htp_infer=${inferTimeMs}ms, neon=$useNativeNeon, mono=$isMono)",
+            "Hexagon HTP NPU upscale ${w}x$h -> ${outW}x$outH tiles=$totalTiles total=${totalMs}ms (htp_infer=${inferTimeMs}ms, neon=$useNativeNeon, mono=$isMono)",
         )
         outBitmap
     }
@@ -526,6 +682,7 @@ internal object QnnNpuUpscaler {
         }
         session = null
         loadedAssetPath = null
+        activeBackendLabel = ""
         progressPct.set(0)
     }
 }

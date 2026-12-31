@@ -47,6 +47,7 @@ private:
   std::vector<ShaderPass> passes;
   int total_scale_w = 2;
   int total_scale_h = 2;
+  GLint max_texture_size = 4096;
   bool supports_fp16_fbo = false;
   bool initialized = false;
 };

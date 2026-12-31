@@ -131,12 +131,15 @@ private:
 
 Waifu2x::Waifu2x(int gpuid, bool _tta_mode, int _num_threads,
                  int _precision_mode, bool _fp16_arithmetic) {
-  vkdev = gpuid == -1 ? 0 : ncnn::get_gpu_device(gpuid);
+  vkdev = gpuid < 0 ? 0 : ncnn::get_gpu_device(gpuid);
   const int detected_threads = ncnn::get_physical_big_cpu_count();
-  num_threads = _num_threads > 0 ? std::clamp(_num_threads, 1, 4)
-                                 : std::clamp(detected_threads - 1, 1, 3);
-  LOGD("CPU helper threads: requested=%d detected_big=%d selected=%d",
-       _num_threads, detected_threads, num_threads);
+  const int default_max_threads = vkdev ? 3 : 4;
+  num_threads = _num_threads > 0
+                    ? std::clamp(_num_threads, 1, 4)
+                    : std::clamp(vkdev ? (detected_threads - 1) : detected_threads,
+                                 1, default_max_threads);
+  LOGD("CPU helper threads: requested=%d detected_big=%d selected=%d gpu=%d",
+       _num_threads, detected_threads, num_threads, vkdev ? 1 : 0);
   precision_mode = _precision_mode;
   fp16_arithmetic = _fp16_arithmetic;
   net.opt.num_threads = num_threads;
@@ -175,6 +178,10 @@ int Waifu2x::load(const std::string &parampath, const std::string &modelpath) {
   net.opt.use_int8_arithmetic = false;
   net.opt.use_bf16_storage = false;
   net.opt.use_bf16_packed = false;
+  active_fp16 = false;
+
+  const bool gpu_fp16_storage_ok =
+      vkdev && vkdev->info.support_fp16_storage() && vkdev->info.support_fp16_packed();
 
   switch (precision_mode) {
   case 1: // FP32
@@ -189,27 +196,33 @@ int Waifu2x::load(const std::string &parampath, const std::string &modelpath) {
     net.opt.use_bf16_storage = true;
     net.opt.use_bf16_packed = true;
     break;
-  case 0: // FP16
+  case 0: // FP16 (only when hardware actually supports it)
   default:
-    net.opt.use_fp16_packed = true;
-    net.opt.use_fp16_storage = true;
-    net.opt.use_fp16_arithmetic =
-        fp16_arithmetic && vkdev && vkdev->info.support_fp16_arithmetic();
+    if (vkdev) {
+      if (gpu_fp16_storage_ok) {
+        net.opt.use_fp16_packed = true;
+        net.opt.use_fp16_storage = true;
+        net.opt.use_fp16_arithmetic =
+            fp16_arithmetic && vkdev->info.support_fp16_arithmetic();
+        active_fp16 = true;
+      } else {
+        LOGD("GPU lacks FP16 packed/storage support; falling back to FP32");
+      }
+    }
     break;
   }
   const bool fp16_arithmetic_supported =
       vkdev && vkdev->info.support_fp16_arithmetic();
-  LOGD("Precision=%d FP16 arithmetic requested=%d supported=%d enabled=%d",
-       precision_mode, fp16_arithmetic ? 1 : 0,
+  LOGD("Precision=%d active_fp16=%d FP16 arithmetic requested=%d supported=%d enabled=%d",
+       precision_mode, active_fp16 ? 1 : 0, fp16_arithmetic ? 1 : 0,
        fp16_arithmetic_supported ? 1 : 0,
        net.opt.use_fp16_arithmetic ? 1 : 0);
 
   // Packed RGBA8 is transported as one uint per pixel, so the fused path does
   // not require 8-bit shader storage or alter the model precision.
-  gpu_pipeline_available = vkdev &&
-                           (precision_mode == 1 ||
-                            (precision_mode == 0 &&
-                             vkdev->info.support_fp16_storage()));
+  const bool use_fp16_shader = active_fp16 && gpu_fp16_storage_ok;
+  gpu_pipeline_available = vkdev && allow_fused_pipeline &&
+                           (precision_mode == 1 || !active_fp16 || use_fp16_shader);
   net.opt.use_packing_layout = true; // Enable packing for better performance
 
   // Additional optimizations (safe for all devices)
@@ -224,7 +237,9 @@ int Waifu2x::load(const std::string &parampath, const std::string &modelpath) {
   // (use_subgroup_ops, use_cooperative_matrix, num_threads)
   // No need to override them here
 
-  net.set_vulkan_device(vkdev);
+  if (vkdev) {
+    net.set_vulkan_device(vkdev);
+  }
 
   if (net.load_param(parampath.c_str()) != 0) {
     LOGE("Failed to load param: %s", parampath.c_str());
@@ -236,7 +251,7 @@ int Waifu2x::load(const std::string &parampath, const std::string &modelpath) {
   }
 
   if (gpu_pipeline_available) {
-    const bool fp16_shader = precision_mode == 0;
+    const bool fp16_shader = use_fp16_shader;
     const uint32_t *preproc_spirv = fp16_shader
                                         ? waifu2x_fused_preproc_fp16_spv
                                         : waifu2x_fused_preproc_fp32_spv;

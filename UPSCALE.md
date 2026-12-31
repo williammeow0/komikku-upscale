@@ -8,10 +8,11 @@
 
 ## Highlights / 核心特性
 
-- **Qualcomm Hexagon HTP NPU Acceleration (`W8A16` / `FP16`)**
-  - Runs `Real-ESRGAN Anime 2x` directly on Snapdragon Hexagon HTP (`V68 / V69 / V73 / V75 / V79 / V81`) via ONNX Runtime QNN Execution Provider (`onnxruntime-android-qnn`).
-  - Uses static `272×272 → 544×544` tiles with folded native 2× `DepthToSpace`, cached QNN context binaries (~100 ms cold load after first compile), and **zero-copy C++ ARM NEON** tile packing/unpacking.
-  - Automatically falls back to **NCNN Vulkan GPU** on non-Snapdragon devices (MediaTek / Exynos / Tensor / Kirin) without any manual configuration.
+- **Universal Multi-Vendor Hardware Routing (All Android Phones & Tablets)**
+  - **Qualcomm Snapdragon (`arm64-v8a`)**: Runs `Real-ESRGAN Anime 2x` directly on Snapdragon Hexagon HTP (`V68 / V69 / V73 / V75 / V79 / V81`) via ONNX Runtime QNN Execution Provider (`W8A16` / `FP16`, cached context binaries, zero-copy C++ ARM NEON tile packing).
+  - **MediaTek Dimensity / Google Tensor / Samsung Exynos (`arm64-v8a`, Android 9+)**: Automatically probes **Android NNAPI NPU** (FP16, CPU disabled) with a built-in validity & latency check, seamlessly falling back to **NCNN Vulkan GPU** if the vendor NNAPI driver is slower or unsupported.
+  - **All Vulkan GPUs (Adreno / Mali / Immortalis / Xclipse / Maleoon / PowerVR)**: Automatically selects safe FP16/FP32 precision and fused/staged pipelines per GPU vendor to prevent artifacts or driver crashes, with automatic **FP32 Vulkan → NCNN multi-threaded CPU** fallback.
+  - **Multi-ABI & Memory Adaptation**: Builds `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `universal` APKs; automatically scales tile sizes (`256 / 192 / 128`) and pixel budgets to device RAM to prevent OOM on 4–6 GB devices.
 - **Multiple Built-In Engines + Custom Model Import**
   - **Real-ESRGAN Anime 2x (Hexagon NPU)** — Print-grade halftone screentone & fine ink line reconstruction at ~1 s/page on Snapdragon NPU.
   - **Real-ESRGAN Anime 2x (Vulkan GPU)** — Universal Vulkan FP16 compute fallback.
@@ -56,10 +57,10 @@ Use any of the following methods:
 
 ### Build APK
 ```bash
-# Preview build (arm64-v8a, installs side-by-side as app.komikku.upscale.beta)
+# Preview build (arm64-v8a + armeabi-v7a + x86_64 + universal, installs side-by-side as app.komikku.upscale.beta)
 ./gradlew :app:assemblePreview
 
-# Release build (arm64-v8a)
+# Release build (all ABIs + universal)
 ./gradlew :app:assembleRelease
 ```
 
