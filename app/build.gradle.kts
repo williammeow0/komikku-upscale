@@ -44,8 +44,8 @@ android {
     defaultConfig {
         applicationId = "app.komikku.upscale"
 
-        versionCode = 82
-        versionName = "1.14.2-upscale"
+        versionCode = 84
+        versionName = "1.14.3-upscale"
 
         externalNativeBuild {
             cmake {
