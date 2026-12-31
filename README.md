@@ -1,7 +1,7 @@
 <div align="center">
 
-> **Komikku Upscale** — Community fork of [komikku-app/komikku](https://github.com/komikku-app/komikku) (synced to v1.14.3) adding universal on-device AI manga super-resolution across **Qualcomm Snapdragon (Hexagon HTP NPU)**, **MediaTek Dimensity / Google Tensor / Samsung Exynos (NNAPI NPU + Vulkan GPU)**, **HiSilicon Kirin / PowerVR**, **17-pass GLES3 Anime4K CNN**, and **multi-threaded CPU fallback**.
-> See **[UPSCALE.md](./UPSCALE.md)** for benchmarks, architecture, custom model import, and build instructions.
+> **Komikku Upscale** — Community fork of [komikku-app/komikku](https://github.com/komikku-app/komikku) (synced to v1.14.3) adding universal on-device AI manga super-resolution across **Qualcomm Snapdragon (Hexagon HTP NPU)**, **MediaTek Dimensity / HiSilicon Kirin / Samsung Exynos / Google Tensor (NCNN Vulkan GPU + 17-pass GLES3 Anime4K CNN + CPU fallback)**, plus optional non-forced in-app OTA updates.
+> See **[UPSCALE.md](./UPSCALE.md)** for real-device benchmarks, architecture, custom model import, and build instructions.
 
 <a href="https://komikku-app.github.io">
   <img width=200px height=200px src="./.github/readme-images/app-icon.png"/>

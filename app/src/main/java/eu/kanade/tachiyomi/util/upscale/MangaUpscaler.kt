@@ -157,8 +157,7 @@ object MangaUpscaler {
         val profile = UpscaleDeviceProfile.detect(context)
         return when {
             profile.supportsQnnHtp -> "待命（优先 Qualcomm Hexagon HTP NPU，自动回退 Vulkan / CPU）"
-            profile.supportsNnapiNpu -> "待命（优先 NNAPI 硬件加速，自动回退 ${profile.gpuSummary}）"
-            UpscaleNative.isLoaded -> "待命（${profile.gpuSummary}）"
+            UpscaleNative.isLoaded -> "待命（GLES3 Anime4K / ${profile.gpuSummary}）"
             else -> "当前架构未加载原生超分库"
         }
     }

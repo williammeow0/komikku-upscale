@@ -50,8 +50,8 @@ enum class UpscaleModel(
 ) {
     REAL_ESRGAN_ANIME_NPU(
         id = "realesrgan_anime_v3_2x_npu",
-        label = "Real-ESRGAN Anime 2x（智能 NPU 优先·推荐）",
-        subtitle = "优先高通 Hexagon / 通用 NNAPI NPU 加速，不支持时自动回退 Vulkan GPU 或 CPU",
+        label = "Real-ESRGAN Anime 2x（高通 NPU 优先·旗舰推荐）",
+        subtitle = "高通 Hexagon HTP NPU 专职加速 · 非高通自动回退 Vulkan GPU / CPU",
         shortName = "ESRGAN 智能",
         badgeLabel = "ESRGAN 2x ✓",
         assetDir = "upscale/realesrgan",
@@ -81,7 +81,7 @@ enum class UpscaleModel(
     ),
     ANIME4K_ULTRA(
         id = "anime4k_cnn_m_2x",
-        label = "Anime4K CNN 2x（极速 GLES3 GPU）",
+        label = "Anime4K CNN 2x（极速 GLES3 GPU·中端/通用推荐）",
         subtitle = "17 层 GLES3 轻量 CNN · 毫秒级出图最省电（不兼容机型自动回退 NCNN）",
         shortName = "Anime4K",
         badgeLabel = "Anime4K CNN ✓",
@@ -160,7 +160,17 @@ enum class UpscaleModel(
  * Android/data/<package>/files/upscale_models/ (inspired by Aidoku's custom Models folder).
  */
 object UpscaleModelRegistry {
+    const val AUTO_ID = "auto"
     const val CUSTOM_PREFIX = "custom:"
+
+    fun defaultModelForDevice(context: Context): UpscaleModel {
+        val profile = UpscaleDeviceProfile.detect(context)
+        return if (profile.supportsQnnHtp) {
+            UpscaleModel.REAL_ESRGAN_ANIME_NPU
+        } else {
+            UpscaleModel.ANIME4K_ULTRA
+        }
+    }
 
     fun customModelsDir(context: Context): File {
         val base = context.getExternalFilesDir(null) ?: context.filesDir
@@ -211,6 +221,9 @@ object UpscaleModelRegistry {
     }
 
     fun resolve(context: Context, id: String): UpscaleModelSpec {
+        if (id.isBlank() || id == AUTO_ID) {
+            return defaultModelForDevice(context).toSpec()
+        }
         if (id.startsWith(CUSTOM_PREFIX)) {
             getCustomModels(context).firstOrNull { it.id == id }?.let { return it }
         }

@@ -9,10 +9,10 @@
 ## Highlights / 核心特性
 
 - **Universal Multi-Vendor Hardware Routing (All Android Phones & Tablets)**
-  - **Qualcomm Snapdragon (`arm64-v8a`)**: Runs `Real-ESRGAN Anime 2x` directly on Snapdragon Hexagon HTP (`V68 / V69 / V73 / V75 / V79 / V81`) via ONNX Runtime QNN Execution Provider (`W8A16` / `FP16`, cached context binaries, zero-copy C++ ARM NEON tile packing).
-  - **MediaTek Dimensity / Google Tensor / Samsung Exynos (`arm64-v8a`, Android 9+)**: Automatically probes **Android NNAPI NPU** (FP16, CPU disabled) with a built-in validity & latency check, seamlessly falling back to **NCNN Vulkan GPU** if the vendor NNAPI driver is slower or unsupported.
+  - **Qualcomm Snapdragon (`arm64-v8a`)**: Defaults to `Real-ESRGAN Anime 2x` on Snapdragon Hexagon HTP (`V68 / V69 / V73 / V75 / V79 / V81`) via ONNX Runtime QNN Execution Provider (`W8A16` / `FP16`, cached context binaries, zero-copy C++ ARM NEON tile packing).
+  - **MediaTek Dimensity / HiSilicon Kirin / Samsung Exynos / Google Tensor / Older Devices**: Automatically defaults to fast **17-pass GLES3 Anime4K CNN 2x** out of the box (with full manual access to `Real-ESRGAN` / `Real-CUGAN Pro` on **NCNN Vulkan GPU**).
   - **All Vulkan GPUs (Adreno / Mali / Immortalis / Xclipse / Maleoon / PowerVR)**: Automatically selects safe FP16/FP32 precision and fused/staged pipelines per GPU vendor to prevent artifacts or driver crashes, with automatic **FP32 Vulkan → NCNN multi-threaded CPU** fallback.
-  - **Multi-ABI & Memory Adaptation**: Builds `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `universal` APKs; automatically scales tile sizes (`256 / 192 / 128`) and pixel budgets to device RAM to prevent OOM on 4–6 GB devices.
+  - **Multi-ABI, Memory Adaptation & Optional OTA Updates**: Builds `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `universal` APKs; scales tile sizes (`256 / 192 / 128`) and pixel budgets to device RAM to prevent OOM; includes built-in non-forced GitHub Releases update checker (auto-download disabled by default).
 - **Multiple Built-In Engines + Custom Model Import**
   - **Real-ESRGAN Anime 2x (Hexagon NPU)** — Print-grade halftone screentone & fine ink line reconstruction at ~1 s/page on Snapdragon NPU.
   - **Real-ESRGAN Anime 2x (Vulkan GPU)** — Universal Vulkan FP16 compute fallback.
@@ -32,13 +32,14 @@
 
 ## Real-Device Benchmarks / 真机实测数据
 
-Measured on **Xiaomi Pad 7** (Snapdragon 7+ Gen 3 / `SM7675`, Hexagon HTP V73 + Adreno 732, `2136×3200` display), full manga page `1114×1600 → 2228×3200` (35 tiles):
+Verified across three distinct Android SoC families:
 
-| Engine / Model | Per Single Page | Double-Page Spread | Notes |
+| Device & SoC | Engine / Backend | Per Single Page | Notes |
 | :--- | :--- | :--- | :--- |
-| **Real-ESRGAN Anime 2x (Hexagon NPU · W8A16 + C++ NEON)** | **0.87 – 0.96 s** (`htp_infer ~770 ms`) | **~1.8 s** | 100% Hexagon HTP NPU, zero CPU fallback, `246 ms` cached context cold load, print-grade neutral B&W screentones |
-| **Real-ESRGAN Anime 2x (Adreno Vulkan GPU)** | ~3.5 – 3.9 s | ~7.2 s | Universal fallback for all Vulkan devices |
-| **Anime4K CNN 2x (17-pass GLES3)** | **~0.13 s** | **~0.20 s** | Instant zero-wait sharpening |
+| **Xiaomi Pad 7** (Snapdragon 7+ Gen 3 / `SM7675`, Hexagon V73 + Adreno 732) | **Real-ESRGAN Anime 2x (Hexagon HTP NPU · W8A16 + C++ NEON)** | **0.87 – 0.99 s** (`htp_infer ~750 ms`) | 100% Hexagon HTP NPU, `242 ms` cached context cold load, `1114×1600 → 2228×3200` (35 tiles) |
+| **Xiaomi Pad 7** (Adreno 732) | **Anime4K CNN 2x (17-pass GLES3)** | **~0.13 s** | Instant zero-wait sharpening |
+| **Redmi Note 11 Pro** (Dimensity 920 / `MT6877`, Mali-G68 MC4, Android 13) | **Anime4K CNN 2x (GLES3)** / **Real-ESRGAN (Mali-G68 Vulkan FP16)** | Fast on Anime4K; multi-second on Real-ESRGAN | Auto-selects `Tile 192` (5 GB RAM tier) & FP16 storage safe mode; clean output with zero artifacts |
+| **Honor V20** (Kirin 980 / `kirin980`, Mali-G76 MP10, Android 10) | **Real-ESRGAN Anime 2x (Mali-G76 Vulkan FP16)** | **13.5 s** (`960×1360 → 1920×2720`, 24 tiles) | Auto-selects `Tile 256` & safe FP16 storage (FP16 arith off); clean B&W halftone output, zero crash |
 
 ---
 

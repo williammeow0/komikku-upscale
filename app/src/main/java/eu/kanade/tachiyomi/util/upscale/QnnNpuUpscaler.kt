@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.util.upscale
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtLoggingLevel
+import ai.onnxruntime.OrtProvider
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.providers.NNAPIFlags
 import android.content.Context
@@ -115,12 +116,21 @@ internal object QnnNpuUpscaler {
                 }
             }
 
-            // Tier 2: Android NNAPI NPU (Dimensity APU / Tensor TPU / Exynos NPU / etc.)
+            // Tier 2: Android NNAPI NPU (only when the bundled ORT binary actually includes NNAPI EP)
             if (sess == null && profile.supportsNnapiNpu && !nnapiRejectedForDevice) {
-                val nnapiResult = initNnapiLocked(context, ortEnv, modelDir, onnxAssetPath, profile)
-                if (nnapiResult != null) {
-                    sess = nnapiResult.first
-                    backendLabel = nnapiResult.second
+                val hasNnapiEp = try {
+                    OrtEnvironment.getAvailableProviders().contains(OrtProvider.NNAPI)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (hasNnapiEp) {
+                    val nnapiResult = initNnapiLocked(context, ortEnv, modelDir, onnxAssetPath, profile)
+                    if (nnapiResult != null) {
+                        sess = nnapiResult.first
+                        backendLabel = nnapiResult.second
+                    }
+                } else {
+                    nnapiRejectedForDevice = true
                 }
             }
 

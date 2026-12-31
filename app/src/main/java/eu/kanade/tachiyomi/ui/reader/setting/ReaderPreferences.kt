@@ -166,7 +166,7 @@ class ReaderPreferences(
 
     val upscaleModel: Preference<String> = preferenceStore.getString(
         "pref_upscale_model",
-        eu.kanade.tachiyomi.util.upscale.UpscaleModel.REAL_ESRGAN_ANIME_NPU.id,
+        eu.kanade.tachiyomi.util.upscale.UpscaleModelRegistry.AUTO_ID,
     )
 
     val upscaleMaxShortSide: Preference<Int> = preferenceStore.getInt("pref_upscale_max_short_side", 1600)
